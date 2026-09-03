@@ -48,6 +48,7 @@
     "**/*.{vhd,vhdl}": "vhdl.md",
     "**/*.m": "matlab.md",
     "**/*.sol": "solidity.md",
-    "**/*.vy": "vyper.md"
+    "**/*.vy": "vyper.md",
+    "**/*.cr": "crystal.md"
   }
 }
