@@ -4,6 +4,7 @@
 package viewer
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandleRepos_Success(t *testing.T) {
@@ -211,5 +213,112 @@ func TestHandleSession_EmptyCWD(t *testing.T) {
 
 	if rr.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rr.Code)
+	}
+}
+
+// writeMarkIdentityFixture writes a session jsonl with a uuid-bearing
+// review_item_done record (two comments, identical content) plus a legacy
+// uuid-less record (also with a duplicate), so both MarkID identity forms
+// and their duplicate handling are exercised end to end.
+func writeMarkIdentityFixture(t *testing.T, root, repo, sid string) {
+	t.Helper()
+	repoDir := filepath.Join(root, repo)
+	if err := os.MkdirAll(repoDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(repoDir, sid+".jsonl"),
+		`{"type":"session_start","timestamp":"2025-01-01T00:00:00Z","cwd":"/x","model":"m"}`,
+		`{"type":"review_item_done","uuid":"11111111-2222-3333-4444-555555555555","filePath":"main.go","comments":[`+
+			`{"content":"same finding","path":"main.go"},`+
+			`{"content":"same finding","path":"main.go"}]}`,
+		`{"type":"review_item_done","filePath":"legacy.go","comments":[`+
+			`{"content":"legacy finding","path":"legacy.go"},`+
+			`{"content":"legacy finding","path":"legacy.go"}]}`,
+		`{"type":"session_end","duration_seconds":5,"files_reviewed":["main.go"]}`,
+	)
+}
+
+// The session page is the marks UI's only server dependency: it must render
+// each card's stable data-mark-id plus the client-side buttons, and carry no
+// mark state itself — marks are browser state, applied by session.js.
+func TestHandleSession_RendersMarkIdentityNotState(t *testing.T) {
+	root := t.TempDir()
+	writeMarkIdentityFixture(t, root, "repo", "s1")
+
+	req := httptest.NewRequest("GET", "/r/repo/s1", nil)
+	rr := httptest.NewRecorder()
+	handleSession(rr, req, root, "repo", "s1")
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	body := rr.Body.String()
+	for _, want := range []string{
+		`data-mark-id="11111111-2222-3333-4444-555555555555#0"`,
+		`data-mark-id="11111111-2222-3333-4444-555555555555#1"`,
+		`data-set-mark="fixed"`, `data-set-mark="ignored"`,
+		`data-hide-marked`, `data-clear-all-marks`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("render missing %s", want)
+		}
+	}
+	if strings.Contains(body, `data-mark="`) {
+		t.Error("render carries a mark state; state must be client-side only")
+	}
+	if strings.Contains(body, `data-set-mark="solved"`) {
+		t.Error("render still offers the collapsed solved state")
+	}
+}
+
+// The viewer is read-only: no route may accept a write. This drives the real
+// StartServer (routes, host guard, headers) and guards against a write API
+// quietly coming back alongside the client-side marks.
+func TestStartServer_HasNoWriteRoutes(t *testing.T) {
+	root := t.TempDir()
+	writeMarkIdentityFixture(t, root, "repo", "s1")
+
+	// Reserve an ephemeral port, release it, and let StartServer claim it.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- StartServer(addr, OpenNever) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-srvErr:
+			t.Fatalf("StartServer: %v", err)
+		default:
+		}
+		c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("viewer did not start listening")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodDelete, http.MethodPut, http.MethodPatch} {
+		req, err := http.NewRequest(method, "http://"+addr+"/r/repo/s1/marks", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s /r/repo/s1/marks: %v", method, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s /r/repo/s1/marks = %d, want 404", method, resp.StatusCode)
+		}
 	}
 }
